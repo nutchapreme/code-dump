@@ -1,0 +1,180 @@
+#include <Arduino.h>
+
+const int pinsA[] = {25, 26};
+const int pinsB[] = {27, 32};
+const int pinsC[] = {13, 21};
+const int pinsD[] = {16, 17};
+
+const int allPins[] = {
+    25, 26, 27, 32, 13, 21, 16, 17
+};
+
+int pulseMs = 40;
+int gapMs = 60;
+
+const int HOLD_MS = 300;
+const int COOLDOWN_MS = 2000;
+
+void allOff() {
+    for (int p : allPins) {
+        digitalWrite(p, LOW);
+    }
+}
+
+void setCoil(const int *p, bool forward) {
+    digitalWrite(p[0], forward ? HIGH : LOW);
+    digitalWrite(p[1], forward ? LOW : HIGH);
+}
+
+void fire(bool a, bool b, bool c, bool d,
+          bool forward, int ms) {
+    allOff();
+
+    if (a) setCoil(pinsA, forward);
+    if (b) setCoil(pinsB, forward);
+    if (c) setCoil(pinsC, forward);
+    if (d) setCoil(pinsD, forward);
+
+    delay(ms);
+    allOff();
+
+    Serial.printf("%s%s%s%s%s - %d ms\n",
+        a ? "A " : "",
+        b ? "B " : "",
+        c ? "C " : "",
+        d ? "D " : "",
+        forward ? "FWD" : "REV",
+        ms);
+}
+
+void sequence(bool reverse) {
+    Serial.println(reverse ?
+        "D -> C -> B -> A" :
+        "A -> B -> C -> D");
+
+    const int *coils[] = {
+        pinsA, pinsB, pinsC, pinsD
+    };
+
+    for (int i = 0; i < 4; i++) {
+        int index = reverse ? 3 - i : i;
+
+        allOff();
+        setCoil(coils[index], true);
+
+        delay(pulseMs);
+        allOff();
+
+        Serial.printf("Coil %c OFF\n", 'A' + index);
+
+        if (i < 3) delay(gapMs);
+    }
+
+    Serial.println("Sequence complete");
+}
+
+void printSettings() {
+    Serial.printf("Pulse: %d ms | Gap: %d ms\n",
+                  pulseMs, gapMs);
+}
+
+void printCommands() {
+    Serial.println("\n--- LSM CONTROLLER ---");
+    Serial.println("s : A -> B -> C -> D");
+    Serial.println("x : D -> C -> B -> A");
+    Serial.println("+/- : Adjust pulse");
+    Serial.println(">/< : Adjust gap");
+    Serial.println("f/r : A FWD/REV");
+    Serial.println("g/v : B FWD/REV");
+    Serial.println("k/l : C FWD/REV");
+    Serial.println("o/p : D FWD/REV");
+    Serial.println("1/! : A+C FWD/REV");
+    Serial.println("2/@ : B+D FWD/REV");
+    Serial.println("h : Help");
+    printSettings();
+}
+
+void setup() {
+    for (int p : allPins) {
+        pinMode(p, OUTPUT);
+        digitalWrite(p, LOW);
+    }
+
+    allOff();
+    Serial.begin(115200);
+    delay(500);
+
+    Serial.println("LSM READY");
+    printCommands();
+}
+
+void loop() {
+    if (!Serial.available()) return;
+
+    char cmd = Serial.read();
+    bool fired = true;
+
+    switch (cmd) {
+        case 's': sequence(false); break;
+        case 'x': sequence(true);  break;
+
+        case 'f': fire(1,0,0,0,true,HOLD_MS); break;
+        case 'r': fire(1,0,0,0,false,HOLD_MS); break;
+
+        case 'g': fire(0,1,0,0,true,HOLD_MS); break;
+        case 'v': fire(0,1,0,0,false,HOLD_MS); break;
+
+        case 'k': fire(0,0,1,0,true,HOLD_MS); break;
+        case 'l': fire(0,0,1,0,false,HOLD_MS); break;
+
+        case 'o': fire(0,0,0,1,true,HOLD_MS); break;
+        case 'p': fire(0,0,0,1,false,HOLD_MS); break;
+
+        case '1': fire(1,0,1,0,true,HOLD_MS); break;
+        case '!': fire(1,0,1,0,false,HOLD_MS); break;
+
+        case '2': fire(0,1,0,1,true,HOLD_MS); break;
+        case '@': fire(0,1,0,1,false,HOLD_MS); break;
+
+        case '+':
+            pulseMs = min(pulseMs + 5, 300);
+            printSettings();
+            fired = false;
+            break;
+
+        case '-':
+            pulseMs = max(pulseMs - 5, 5);
+            printSettings();
+            fired = false;
+            break;
+
+        case '>':
+            gapMs = min(gapMs + 10, 500);
+            printSettings();
+            fired = false;
+            break;
+
+        case '<':
+            gapMs = max(gapMs - 10, 0);
+            printSettings();
+            fired = false;
+            break;
+
+        case 'h':
+            printCommands();
+            fired = false;
+            break;
+
+        default:
+            fired = false;
+            break;
+    }
+
+    if (fired) {
+        allOff();
+        delay(COOLDOWN_MS);
+        Serial.println("Ready");
+    }
+
+    while (Serial.available()) Serial.read();
+}
