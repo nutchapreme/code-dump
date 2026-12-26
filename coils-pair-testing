@@ -1,0 +1,122 @@
+// LSM same-side pair test
+// Serial Monitor: 115200 baud
+
+const int CA1 = 25, CA2 = 26;
+const int CB1 = 27, CB2 = 32;
+const int CC1 = 13, CC2 = 21;
+const int CD1 = 16, CD2 = 17;
+
+const int pinsA[] = {CA1, CA2};
+const int pinsB[] = {CB1, CB2};
+const int pinsC[] = {CC1, CC2};
+const int pinsD[] = {CD1, CD2};
+
+const int PULSE_MS = 40;
+const int COOLDOWN_MS = 2000;
+
+void allOff() {
+  int all[] = {
+    CA1, CA2, CB1, CB2,
+    CC1, CC2, CD1, CD2
+  };
+
+  for (int p : all) {
+    digitalWrite(p, LOW);
+  }
+}
+
+void setCoil(const int *p, bool forward) {
+  digitalWrite(p[0], forward ? HIGH : LOW);
+  digitalWrite(p[1], forward ? LOW : HIGH);
+}
+
+void fire(bool a, bool b, bool c, bool d,
+          bool forward) {
+
+  allOff();
+
+  if (a) setCoil(pinsA, forward);
+  if (b) setCoil(pinsB, forward);
+  if (c) setCoil(pinsC, forward);
+  if (d) setCoil(pinsD, forward);
+
+  delay(PULSE_MS);
+  allOff();
+
+  Serial.printf("%s%s%s%s%s\n",
+    a ? "A " : "",
+    b ? "B " : "",
+    c ? "C " : "",
+    d ? "D " : "",
+    forward ? "FWD" : "REV");
+
+  delay(COOLDOWN_MS);
+}
+
+void setup() {
+  int all[] = {
+    CA1, CA2, CB1, CB2,
+    CC1, CC2, CD1, CD2
+  };
+
+  for (int p : all) {
+    pinMode(p, OUTPUT);
+    digitalWrite(p, LOW);
+  }
+
+  allOff();
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("Same-side pair test ready");
+  Serial.println("1/! : A+C FWD/REV");
+  Serial.println("2/@ : B+D FWD/REV");
+  Serial.println("f/r : A FWD/REV");
+  Serial.println("g/v : B FWD/REV");
+  Serial.println("k/l : C FWD/REV");
+  Serial.println("o/p : D FWD/REV");
+}
+
+void loop() {
+  if (!Serial.available()) return;
+
+  char cmd = Serial.read();
+
+  switch (cmd) {
+
+    // Same-side pair 1: A + C
+    case '1':
+      fire(1,0,1,0,true);
+      break;
+
+    case '!':
+      fire(1,0,1,0,false);
+      break;
+
+    // Same-side pair 2: B + D
+    case '2':
+      fire(0,1,0,1,true);
+      break;
+
+    case '@':
+      fire(0,1,0,1,false);
+      break;
+
+    // Individual coils
+    case 'f': fire(1,0,0,0,true);  break;
+    case 'r': fire(1,0,0,0,false); break;
+
+    case 'g': fire(0,1,0,0,true);  break;
+    case 'v': fire(0,1,0,0,false); break;
+
+    case 'k': fire(0,0,1,0,true);  break;
+    case 'l': fire(0,0,1,0,false); break;
+
+    case 'o': fire(0,0,0,1,true);  break;
+    case 'p': fire(0,0,0,1,false); break;
+
+    default: break;
+  }
+
+  while (Serial.available()) Serial.read();
+}
