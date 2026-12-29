@@ -1,0 +1,828 @@
+import cv2
+import mediapipe as mp
+import time
+import math
+from collections import deque
+
+# =========================
+# Configuration
+# =========================
+
+SMOOTHING = 0.15
+GESTURE_HOLD = 0.25
+EMOTION_HOLD = 1.2
+CROWN_COOLDOWN = 2.0
+
+CROWN_ANGLES = {
+    "NEUTRAL": 0,
+    "HAPPY": 90,
+    "ANGRY": 180,
+    "STARTLED": 270
+}
+
+# =========================
+# Hand landmarker
+# =========================
+
+options = mp.tasks.vision.HandLandmarkerOptions(
+    base_options=mp.tasks.BaseOptions(
+        model_asset_path="hand_landmarker.task"
+    ),
+    running_mode=mp.tasks.vision.RunningMode.VIDEO,
+    num_hands=2
+)
+
+detector = mp.tasks.vision.HandLandmarker.create_from_options(
+    options
+)
+
+# =========================
+# Pose landmarker
+# =========================
+
+pose_options = mp.tasks.vision.PoseLandmarkerOptions(
+    base_options=mp.tasks.BaseOptions(
+        model_asset_path="pose_landmarker.task"
+    ),
+    running_mode=mp.tasks.vision.RunningMode.VIDEO,
+    num_poses=1
+)
+
+pose_detector = (
+    mp.tasks.vision.PoseLandmarker
+    .create_from_options(pose_options)
+)
+
+cap = cv2.VideoCapture(0)
+
+# Head position
+yaw = 90.0
+pitch = 90.0
+
+# Emotion state
+emotion = "NEUTRAL"
+candidate = "NEUTRAL"
+candidate_since = time.monotonic()
+hold_until = 0.0
+
+last_hand_seen = time.monotonic()
+
+# Crown state
+crown_face = "NEUTRAL"
+crown_angle = 0
+last_crown_change = -float("inf")
+
+# Gesture histories
+palm_history = {}
+wai_history = deque()
+wai_until = 0.0
+
+
+# =========================
+# Utility functions
+# =========================
+
+def distance(a, b):
+
+    return math.hypot(
+        a[0] - b[0],
+        a[1] - b[1]
+    )
+
+
+def finger_extended(points, mcp, pip, tip):
+
+    a = points[mcp]
+    b = points[pip]
+    c = points[tip]
+
+    v1 = (a[0] - b[0], a[1] - b[1])
+    v2 = (c[0] - b[0], c[1] - b[1])
+
+    denominator = math.hypot(*v1) * math.hypot(*v2)
+
+    if denominator == 0:
+        return False
+
+    dot = v1[0] * v2[0] + v1[1] * v2[1]
+
+    cosine = max(-1, min(1, dot / denominator))
+    angle = math.degrees(math.acos(cosine))
+
+    return (
+        angle > 155
+        and distance(points[0], points[tip])
+        > 1.1 * distance(points[0], points[pip])
+    )
+
+
+def finger_states(points):
+
+    # Index, middle, ring, pinky
+    return [
+        finger_extended(points, 5, 6, 8),
+        finger_extended(points, 9, 10, 12),
+        finger_extended(points, 13, 14, 16),
+        finger_extended(points, 17, 18, 20)
+    ]
+
+
+# =========================
+# Korean finger heart
+# =========================
+
+def is_finger_heart(points, fingers, scale):
+
+    crossing_gap = min(
+        distance(points[3], points[6]),
+        distance(points[3], points[7]),
+        distance(points[4], points[6]),
+        distance(points[4], points[7])
+    )
+
+    crossed = crossing_gap < scale * 0.35
+
+    touching = (
+        distance(points[4], points[8])
+        < scale * 0.45
+    )
+
+    others_folded = not any(fingers[1:])
+
+    index_length = (
+        distance(points[5], points[6])
+        + distance(points[6], points[7])
+        + distance(points[7], points[8])
+    )
+
+    if index_length == 0:
+        return False
+
+    index_out = (
+        distance(points[5], points[8])
+        / index_length > 0.70
+    )
+
+    thumb_out = (
+        distance(points[4], points[5])
+        > scale * 0.60
+    )
+
+    return (
+        (crossed or touching)
+        and others_folded
+        and index_out
+        and thumb_out
+    )
+
+
+# =========================
+# I love you gesture
+# =========================
+
+def is_ily(points, fingers, scale):
+
+    correct_fingers = fingers == [
+        True, False, False, True
+    ]
+
+    thumb_out = (
+        distance(points[4], points[5]) > scale * 0.7
+        and distance(points[4], points[9]) > scale * 0.95
+    )
+
+    return correct_fingers and thumb_out
+
+
+# =========================
+# Two-handed heart
+# =========================
+
+def is_two_hand_heart(a, b):
+
+    scale = (
+        distance(a[0], a[9])
+        + distance(b[0], b[9])
+    ) / 2
+
+    thumbs_close = distance(a[4], b[4]) < scale * 0.5
+    index_close = distance(a[8], b[8]) < scale * 0.5
+
+    thumb_y = (a[4][1] + b[4][1]) / 2
+    index_y = (a[8][1] + b[8][1]) / 2
+
+    correct_shape = thumb_y - index_y > scale * 0.35
+
+    hands_separate = (
+        distance(a[0], b[0]) > scale * 0.8
+    )
+
+    return (
+        thumbs_close
+        and index_close
+        and correct_shape
+        and hands_separate
+    )
+
+
+# =========================
+# Thumbs up / down
+# =========================
+
+def thumb_direction(points, fingers, scale):
+
+    if any(fingers):
+        return None
+
+    thumb_length = (
+        distance(points[2], points[3])
+        + distance(points[3], points[4])
+    )
+
+    if thumb_length == 0:
+        return None
+
+    thumb_reach = (
+        distance(points[2], points[4])
+        / thumb_length
+    )
+
+    if thumb_reach < 0.75:
+        return None
+
+    dx = points[4][0] - points[2][0]
+    dy = points[4][1] - points[2][1]
+
+    if abs(dy) < max(scale * 0.45, abs(dx)):
+        return None
+
+    if distance(points[4], points[9]) < scale * 0.6:
+        return None
+
+    if dy < 0:
+        return "UP"
+
+    return "DOWN"
+
+
+# =========================
+# Thai wai - hand tracking
+# =========================
+
+def upright_hand(points):
+
+    scale = distance(points[0], points[9])
+
+    return (
+        points[0][1] - points[12][1] > scale * 0.75
+        and abs(points[0][0] - points[12][0])
+        < scale * 1.2
+    )
+
+
+def is_wai(hands, now):
+
+    global wai_until
+
+    if len(hands) == 2:
+
+        a, b = hands
+
+        if upright_hand(a) and upright_hand(b):
+
+            scale = (
+                distance(a[0], a[9])
+                + distance(b[0], b[9])
+            ) / 2
+
+            if scale < 1:
+                return False
+
+            palm_gap = distance(a[9], b[9]) / scale
+
+            fingertip_gap = (
+                distance(a[12], b[12]) / scale
+            )
+
+            wai_history.append((now, palm_gap))
+
+            while (
+                wai_history
+                and now - wai_history[0][0] > 0.6
+            ):
+                wai_history.popleft()
+
+            previous_gap = max(
+                gap for _, gap in wai_history
+            )
+
+            approaching = previous_gap - palm_gap > 0.16
+
+            close = (
+                palm_gap < 0.65
+                and fingertip_gap < 0.75
+            )
+
+            moving_together = (
+                palm_gap < 0.90
+                and fingertip_gap < 0.95
+                and approaching
+            )
+
+            if close or moving_together:
+
+                wai_until = now + 0.8
+                return True
+
+        else:
+            wai_history.clear()
+
+    else:
+        wai_history.clear()
+
+    # Remember wai if one hand becomes occluded
+    if len(hands) == 1:
+
+        if now < wai_until and upright_hand(hands[0]):
+            return True
+
+    if not hands:
+        wai_until = 0.0
+
+    return False
+
+
+# =========================
+# Thai wai - pose backup
+# =========================
+
+def is_wai_pose(pose_result, hands, w, h):
+
+    if not pose_result.pose_landmarks:
+        return False
+
+    if not any(upright_hand(p) for p in hands):
+        return False
+
+    landmarks = pose_result.pose_landmarks[0]
+
+    points = [
+        (lm.x * w, lm.y * h)
+        for lm in landmarks
+    ]
+
+    required = [11, 12, 13, 14, 15, 16]
+
+    if any(
+        (landmarks[i].visibility or 0) < 0.25
+        for i in required
+    ):
+        return False
+
+    left_shoulder = points[11]
+    right_shoulder = points[12]
+
+    left_elbow = points[13]
+    right_elbow = points[14]
+
+    left_wrist = points[15]
+    right_wrist = points[16]
+
+    shoulder_width = distance(
+        left_shoulder, right_shoulder
+    )
+
+    if shoulder_width < 30:
+        return False
+
+    wrists_close = (
+        distance(left_wrist, right_wrist)
+        < shoulder_width * 0.28
+    )
+
+    elbows_apart = (
+        distance(left_elbow, right_elbow)
+        > shoulder_width * 0.4
+    )
+
+    wrist_y = (
+        left_wrist[1] + right_wrist[1]
+    ) / 2
+
+    elbow_y = (
+        left_elbow[1] + right_elbow[1]
+    ) / 2
+
+    wrists_above_elbows = wrist_y < elbow_y
+
+    return (
+        wrists_close
+        and elbows_apart
+        and wrists_above_elbows
+    )
+
+
+# =========================
+# Approaching palm
+# =========================
+
+def approaching_palm(hands, handedness, now):
+
+    active_hands = set()
+    approaching = False
+
+    for i, points in enumerate(hands):
+
+        if not all(finger_states(points)):
+            continue
+
+        label = handedness[i][0].category_name
+
+        active_hands.add(label)
+
+        scale = distance(points[0], points[9])
+
+        if label not in palm_history:
+            palm_history[label] = deque()
+
+        history = palm_history[label]
+
+        history.append((now, scale))
+
+        while (
+            history
+            and now - history[0][0] > 0.65
+        ):
+            history.popleft()
+
+        if history:
+
+            old_time, old_scale = history[0]
+
+            if (
+                now - old_time > 0.18
+                and scale > old_scale * 1.25
+            ):
+                approaching = True
+
+    for label in list(palm_history):
+
+        if label not in active_hands:
+            del palm_history[label]
+
+    return approaching
+
+
+# =========================
+# Gesture classification
+# =========================
+
+def detect_gesture(
+    hands,
+    handedness,
+    image,
+    timestamp,
+    now,
+    w,
+    h
+):
+
+    wai_detected = is_wai(hands, now)
+
+    if not hands:
+
+        palm_history.clear()
+
+        return "IDLE", "No hand"
+
+    approaching = approaching_palm(
+        hands, handedness, now
+    )
+
+    # Two-handed heart
+    if len(hands) == 2:
+
+        if is_two_hand_heart(hands[0], hands[1]):
+
+            return "HAPPY", "Two-handed heart"
+
+    # Pose backup for occluded wai
+    if not wai_detected and len(hands) == 1:
+
+        if upright_hand(hands[0]):
+
+            pose_result = pose_detector.detect_for_video(
+                image, timestamp
+            )
+
+            wai_detected = is_wai_pose(
+                pose_result, hands, w, h
+            )
+
+    if wai_detected:
+
+        return "RESPECTFUL", "Wai"
+
+    # Examine either hand
+    for points in hands:
+
+        fingers = finger_states(points)
+        scale = distance(points[0], points[9])
+
+        if is_ily(points, fingers, scale):
+
+            return "HAPPY", "I love you"
+
+        if is_finger_heart(points, fingers, scale):
+
+            return "HAPPY", "Finger heart"
+
+        if fingers == [
+            False, True, False, False
+        ]:
+
+            return "ANGRY", "Middle finger"
+
+        direction = thumb_direction(
+            points, fingers, scale
+        )
+
+        if direction == "UP":
+
+            return "PROUD", "Thumbs up"
+
+        if direction == "DOWN":
+
+            return "SAD", "Thumbs down"
+
+    # Both hands can trigger startle independently
+    if approaching:
+
+        return "STARTLED", "Approaching palm"
+
+    return "NEUTRAL", "Tracking"
+
+
+# =========================
+# Main program
+# =========================
+
+while True:
+
+    success, frame = cap.read()
+
+    if not success:
+        break
+
+    frame = cv2.flip(frame, 1)
+
+    rgb = cv2.cvtColor(
+        frame, cv2.COLOR_BGR2RGB
+    )
+
+    image = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=rgb
+    )
+
+    now = time.monotonic()
+    timestamp = time.monotonic_ns() // 1000000
+
+    result = detector.detect_for_video(
+        image, timestamp
+    )
+
+    h, w, _ = frame.shape
+
+    hands = []
+
+    # Draw hand landmarks
+    for hand in result.hand_landmarks:
+
+        points = [
+            (landmark.x * w, landmark.y * h)
+            for landmark in hand
+        ]
+
+        hands.append(points)
+
+        for x, y in points:
+
+            cv2.circle(
+                frame,
+                (int(x), int(y)),
+                5,
+                (0, 255, 0),
+                -1
+            )
+
+    # -----------------------
+    # Head movement
+    # -----------------------
+
+    if hands:
+
+        last_hand_seen = now
+
+        points = max(
+            hands,
+            key=lambda p: distance(p[0], p[9])
+        )
+
+        hand_x = max(
+            0.0, min(1.0, points[9][0] / w)
+        )
+
+        hand_y = max(
+            0.0, min(1.0, points[9][1] / h)
+        )
+
+        x = int(hand_x * w)
+        y = int(hand_y * h)
+
+        # Yaw +/-15 degrees
+        # Pitch +/-5 degrees
+        target_yaw = 75 + hand_x * 30
+        target_pitch = 95 - hand_y * 10
+
+        yaw += SMOOTHING * (target_yaw - yaw)
+        pitch += SMOOTHING * (target_pitch - pitch)
+
+        cv2.circle(
+            frame,
+            (x, y),
+            10,
+            (0, 0, 255),
+            -1
+        )
+
+    elif now - last_hand_seen > 0.8:
+
+        yaw += SMOOTHING * (90 - yaw)
+        pitch += SMOOTHING * (90 - pitch)
+
+    # -----------------------
+    # Gesture detection
+    # -----------------------
+
+    detected, gesture = detect_gesture(
+        hands,
+        result.handedness,
+        image,
+        timestamp,
+        now,
+        w,
+        h
+    )
+
+    # Gesture stability
+    if detected != candidate:
+
+        candidate = detected
+        candidate_since = now
+
+    new_emotion = emotion
+
+    if candidate not in ["NEUTRAL", "IDLE"]:
+
+        required_time = GESTURE_HOLD
+
+        if candidate == "STARTLED":
+            required_time = 0.0
+
+        if now - candidate_since >= required_time:
+
+            new_emotion = candidate
+            hold_until = now + EMOTION_HOLD
+
+    elif now >= hold_until:
+
+        new_emotion = candidate
+
+    # -----------------------
+    # Emotion state
+    # -----------------------
+
+    if new_emotion != emotion:
+
+        emotion = new_emotion
+
+        print("Emotion:", emotion)
+
+    # -----------------------
+    # Digital eye state
+    # -----------------------
+
+    eye_state = emotion
+
+    if emotion == "IDLE":
+        eye_state = "SLEEPY"
+
+    # -----------------------
+    # Physical crown state
+    # -----------------------
+
+    # Only four physical crown faces.
+    # Other emotions change eyes only.
+
+    desired_crown = None
+
+    if emotion in CROWN_ANGLES:
+
+        desired_crown = emotion
+
+    elif emotion == "IDLE":
+
+        desired_crown = "NEUTRAL"
+
+    if (
+        desired_crown is not None
+        and desired_crown != crown_face
+        and now - last_crown_change >= CROWN_COOLDOWN
+    ):
+
+        crown_face = desired_crown
+        crown_angle = CROWN_ANGLES[crown_face]
+
+        last_crown_change = now
+
+        print(
+            "Crown:",
+            crown_face,
+            crown_angle
+        )
+
+    # -----------------------
+    # Display
+    # -----------------------
+
+    colors = {
+        "HAPPY": (0, 255, 0),
+        "ANGRY": (0, 0, 255),
+        "STARTLED": (0, 165, 255),
+        "PROUD": (0, 215, 255),
+        "SAD": (255, 100, 0),
+        "RESPECTFUL": (200, 255, 200),
+        "NEUTRAL": (255, 255, 255),
+        "IDLE": (180, 180, 180)
+    }
+
+    cv2.putText(
+        frame,
+        f"Yaw: {yaw:.1f} Pitch: {pitch:.1f}",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 0),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Emotion: {emotion}",
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        colors[emotion],
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Gesture: {gesture}",
+        (20, 120),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Eyes: {eye_state}",
+        (20, 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Crown: {crown_face} ({crown_angle} deg)",
+        (20, 200),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 215, 0),
+        2
+    )
+
+    cv2.imshow("Project YAK", frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+detector.close()
+pose_detector.close()
+cv2.destroyAllWindows()
